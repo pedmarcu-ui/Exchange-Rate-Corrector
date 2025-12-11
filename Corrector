@@ -1,0 +1,705 @@
+# -*- coding: utf-8 -*-
+"""
+Exchange Rate Corrector v5.2.4 (GUI)
+- Progreso en % y ETA (tiempo restante) en la UI durante el procesamiento
+- Basado en v5.2.3: OER primero para histórico (configurable), anti-429 sin esperas si se salta,
+  deshabilitación de EXHOST histórico tras exceso de 429, trazabilidad y formateos Excel
+
+Variables útiles (defaults recomendados):
+  HIST_PROVIDER_ORDER=OER,EXH,FF
+  LATEST_PROVIDER_ORDER=EXH,OER,FF
+  MAX_429_PER_PAIR=1, SKIP_ON_429=true
+  EXH_DISABLE_HIST_AFTER_429=5
+  THROTTLE_MS_MIN=250, THROTTLE_MS_MAX=700, BACKOFF_DAYS=2, HTTP_TIMEOUT=12
+"""
+import os
+import time
+import random
+import unicodedata
+import tkinter as tk
+from tkinter import filedialog, messagebox
+from tkinter import ttk
+import threading
+import logging
+import pandas as pd
+import numpy as np
+import requests
+from datetime import date
+from collections import Counter, defaultdict
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from openpyxl.styles import Alignment, Font, PatternFill, numbers
+from openpyxl.worksheet.table import Table, TableStyleInfo
+from typing import Optional, Tuple, Dict, List
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+TARGET_CURRENCY = "USD"
+EXHOST_API_KEY = os.getenv("EXHOST_API_KEY", "a7df55b37f39fa28e668f302bc215b66")
+EXHOST_USE_API_KEY = os.getenv("EXHOST_USE_API_KEY", "true").lower() in ("1","true","yes")
+FRANKFURTER_BASE = os.getenv("FRANKFURTER_BASE", "https://api.frankfurter.app")
+OER_API_KEY = os.getenv("OER_API_KEY", "3ed267931e664ef088a2a1885ca89ba4")
+USE_OER_LATEST = os.getenv("USE_OER_LATEST", "true").lower() in ("1","true","yes")
+USE_OER_HISTORIC = os.getenv("USE_OER_HISTORIC", "true").lower() in ("1","true","yes")
+HTTP_TIMEOUT = int(float(os.getenv("HTTP_TIMEOUT", 12)))
+THROTTLE_MS_MIN = int(float(os.getenv("THROTTLE_MS_MIN", 250)))
+THROTTLE_MS_MAX = int(float(os.getenv("THROTTLE_MS_MAX", 700)))
+BACKOFF_DAYS = int(float(os.getenv("BACKOFF_DAYS", 2)))
+
+MAX_429_PER_PAIR = int(float(os.getenv("MAX_429_PER_PAIR", 1)))
+RATE_LIMIT_BASE_S = float(os.getenv("RATE_LIMIT_BASE_S", 2.5))
+RATE_LIMIT_MAX_S = float(os.getenv("RATE_LIMIT_MAX_S", 20))
+SKIP_ON_429 = os.getenv("SKIP_ON_429", "true").lower() in ("1","true","yes")
+
+HIST_PROVIDER_ORDER: List[str] = [s.strip().upper() for s in os.getenv("HIST_PROVIDER_ORDER", "OER,EXH,FF").split(",") if s.strip()]
+LATEST_PROVIDER_ORDER: List[str] = [s.strip().upper() for s in os.getenv("LATEST_PROVIDER_ORDER", "EXH,OER,FF").split(",") if s.strip()]
+EXH_DISABLE_HIST_AFTER_429 = int(float(os.getenv("EXH_DISABLE_HIST_AFTER_429", 5)))
+
+EXHOST_BASE = "https://api.exchangerate.host"
+
+COUNTRY_TO_CURRENCY = {
+    "argentina": "ARS", "afganistán": "AFN", "albania": "ALL", "alemania": "EUR", "andorra": "EUR",
+    "angola": "AOA", "antigua y barbuda": "XCD", "arabia saudita": "SAR", "argelia": "DZD",
+    "australia": "AUD", "austria": "EUR", "bahamas": "BSD", "bangladesh": "BDT", "barbados": "BBD",
+    "bélgica": "EUR", "belice": "BZD", "benín": "XOF", "bolivia": "BOB", "bosnia y herzegovina": "BAM",
+    "botsuana": "BWP", "brasil": "BRL", "brunéi": "BND", "bulgaria": "BGN", "burkina faso": "XOF",
+    "burundi": "BIF", "cabo verde": "CVE", "camboya": "KHR", "camerún": "XAF", "canadá": "CAD",
+    "chad": "XAF", "chile": "CLP", "china": "CNY", "chipre": "EUR", "colombia": "COP",
+    "comoras": "KMF", "corea del sur": "KRW", "costa rica": "CRC", "croacia": "HRK", "cuba": "CUP",
+    "dinamarca": "DKK", "ecuador": "USD", "egipto": "EGP", "el salvador": "USD", "emiratos árabes unidos": "AED",
+    "eritrea": "ERN", "eslovaquia": "EUR", "eslovenia": "EUR", "españa": "EUR", "estados unidos": "USD",
+    "estonia": "EUR", "etiopía": "ETB", "filipinas": "PHP", "finlandia": "EUR", "fiyi": "FJD",
+    "francia": "EUR", "georgia": "GEL", "ghana": "GHS", "granada": "XCD", "grecia": "EUR",
+    "guatemala": "GTQ", "guinea": "GNF", "guyana": "GYD", "haití": "HTG", "holanda": "EUR",
+    "honduras": "HNL", "hungría": "HUF", "india": "INR", "indonesia": "IDR", "irak": "IQD",
+    "irlanda": "EUR", "irán": "IRR", "islandia": "ISK", "islas salomón": "SBD", "israel": "ILS",
+    "italia": "EUR", "jamaica": "JMD", "japón": "JPY", "jordania": "JOD", "kazajistán": "KZT",
+    "kenia": "KES", "kirguistán": "KGS", "kosovo": "EUR", "kuwait": "KWD", "laos": "LAK",
+    "letonia": "EUR", "líbano": "LBP", "lesoto": "LSL", "liberia": "LRD", "libia": "LYD",
+    "liechtenstein": "CHF", "lituania": "EUR", "luxemburgo": "EUR", "madagascar": "MGA", "malasia": "MYR",
+    "malaui": "MWK", "maldivas": "MVR", "malí": "XOF", "malta": "EUR", "marruecos": "MAD",
+    "mauricio": "MUR", "mauritania": "MRU", "méxico": "MXN", "micronesia": "USD", "moldavia": "MDL",
+    "mónaco": "EUR", "mongolia": "MNT", "montenegro": "EUR", "mozambique": "MZN", "namibia": "NAD",
+    "nauru": "AUD", "nepal": "NPR", "nicaragua": "NIO", "níger": "XOF", "nigeria": "NGN",
+    "noruega": "NOK", "nueva zelanda": "NZD", "omán": "OMR", "países bajos": "EUR", "pakistán": "PKR",
+    "panamá": "USD", "papúa nueva guinea": "PGK", "paraguay": "PYG", "perú": "PEN", "polonia": "PLN",
+    "portugal": "EUR", "puerto rico": "USD", "reino unido": "GBP", "república checa": "CZK", "república del congo": "XAF",
+    "república democrática del congo": "CDF", "república dominicana": "DOP", "ruanda": "RWF", "rumanía": "RON",
+    "rusia": "RUB", "samoa": "WST", "san cristóbal y nieves": "XCD", "san marino": "EUR",
+    "san vicente y las granadinas": "XCD", "santa lucía": "XCD", "senegal": "XOF", "serbia": "RSD",
+    "seychelles": "SCR", "sierra leona": "SLL", "singapur": "SGD", "siria": "SYP", "somalia": "SOS",
+    "sri lanka": "LKR", "sudáfrica": "ZAR", "sudán": "SDG", "suecia": "SEK", "suiza": "CHF",
+    "surinam": "SRD", "tailandia": "THB", "tanzania": "TZS", "tayikistán": "TJS", "timor oriental": "USD",
+    "togo": "XOF", "tonga": "TOP", "trinidad y tobago": "TTD", "túnez": "TND", "turquía": "TRY",
+    "turkmenistán": "TMT", "tuvalu": "AUD", "ucrania": "UAH", "uganda": "UGX", "uruguay": "UYU",
+    "uzbekistán": "UZS", "vanuatu": "VUV", "venezuela": "VES", "vietnam": "VND", "yemen": "YER",
+    "zambia": "ZMW", "zimbabue": "ZWL",
+    "usa": "USD", "united states": "USD", "united states of america": "USD",
+    "turkey": "TRY", "japan": "JPY", "egypt": "EGP", "south korea": "KRW", "croatia": "HRK",
+    "aruba": "AWG", "moldova": "MDL", "ukraine": "UAH", "curacao": "ANG", "trinidad and tobago": "TTD",
+    "panama": "USD", "poland": "PLN", "kazakhstan": "KZT", "brazil": "BRL", "philippines": "PHP",
+    "north macedonia": "MKD", "macedonia": "MKD", "armenia": "AMD", "dominican republic": "DOP",
+    "united arab emirates": "AED", "switzerland": "CHF", "malaysia": "MYR", "pakistan": "PKR", "algeria": "DZD",
+}
+
+ALIASES = {
+    "dubai": "united arab emirates",
+    "switzeralnd": "switzerland",
+    "curaçao": "curacao",
+    "cura\u00e7ao": "curacao",
+}
+
+def _strip_accents(s: str) -> str:
+    s_nfkd = unicodedata.normalize("NFKD", s)
+    return "".join(ch for ch in s_nfkd if not unicodedata.combining(ch))
+
+def _norm_country_raw(pais: str) -> str:
+    if not isinstance(pais, str):
+        return ""
+    s = _strip_accents(pais.strip().lower())
+    s = ALIASES.get(s, s)
+    return s
+
+SRC_EXH_CONVERT = "exhost_convert"
+SRC_EXH_CONVERT_INV = "exhost_convert_inverse"
+SRC_EXH_LATEST = "exhost_latest"
+SRC_EXH_LATEST_INV = "exhost_latest_inverse"
+SRC_OER_HIST = "oer_historic"
+SRC_OER_LATEST = "oer_latest"
+SRC_FF_EUR = "frankfurter_eur_cross"
+SRC_SAME = "same_currency"
+
+class ExchangeRateApp:
+    def __init__(self, master):
+        self.master = master
+        master.title("Exchange Rate Corrector v5.2.4 (Progreso + ETA)")
+        master.lift(); master.attributes('-topmost', True); master.after(800, lambda: master.attributes('-topmost', False))
+
+        self.label = tk.Label(master, text="Selecciona un archivo Excel para corregir tasas:")
+        self.label.pack(pady=8)
+
+        self.file_path_var = tk.StringVar()
+        self.file_entry = tk.Entry(master, textvariable=self.file_path_var, width=70, state='readonly')
+        self.file_entry.pack(pady=4)
+
+        self.browse_button = tk.Button(master, text="Seleccionar archivo", command=self.browse_file)
+        self.browse_button.pack(pady=2)
+
+        self.process_button = tk.Button(master, text="Procesar archivo", command=self.start_processing, state='disabled')
+        self.process_button.pack(pady=2)
+
+        # Barra de progreso + etiqueta ETA
+        self.progress = ttk.Progressbar(master, length=620, mode='determinate', maximum=100)
+        self.progress.pack(pady=6)
+        self.progress_label = tk.Label(master, text="Progreso: 0% | ETA: --:-- | Fase: -")
+        self.progress_label.pack(pady=2)
+
+        self.save_log_button = tk.Button(master, text="Guardar log (.txt)", command=self.save_log)
+        self.save_log_button.pack(pady=2)
+
+        self.status_text = tk.Text(master, height=20, width=120, state='disabled')
+        self.status_text.pack(pady=6)
+
+        self.session = requests.Session()
+        retries = Retry(total=5, backoff_factor=0.6, status_forcelist=[500, 502, 503, 504], allowed_methods={"GET"})
+        adapter = HTTPAdapter(max_retries=retries)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
+        self.session.headers.update({"User-Agent": "ExchangeRateCorrector/5.2.4"})
+
+        self.global_429_count = 0
+        self.global_429_wait = RATE_LIMIT_BASE_S
+        self.pair_429_counts = defaultdict(int)
+        self.exh_hist_disabled = False
+
+        self.hist_cache: Dict[Tuple[str, str, str], Tuple[Optional[float], Optional[str]]] = {}
+        self.latest_cache: Dict[Tuple[str, str], Tuple[Optional[float], Optional[str]]] = {}
+
+        # Estado para progreso/ETA
+        self.total_steps = 1
+        self.done_steps = 0
+        self.process_start = None
+
+        if EXHOST_API_KEY and EXHOST_USE_API_KEY:
+            self.log("exchangerate.host: API key activada (vía env o embebida).")
+        else:
+            self.log("exchangerate.host: API key desactivada; se intentará sin clave.")
+        if OER_API_KEY:
+            self.log("Open Exchange Rates: API key embebida/detectada. (Historic+Latest habilitados)")
+        else:
+            self.log("Open Exchange Rates: sin API key; los fallbacks OER se omitirán.")
+        self.log(f"HIST_PROVIDER_ORDER={HIST_PROVIDER_ORDER}; LATEST_PROVIDER_ORDER={LATEST_PROVIDER_ORDER}")
+
+    # ---------------- UI helpers ----------------
+    def log(self, message: str):
+        def _append():
+            self.status_text.config(state='normal')
+            self.status_text.insert(tk.END, message + "\n")
+            self.status_text.see(tk.END)
+            self.status_text.config(state='disabled')
+        self.master.after(0, _append)
+
+    def _fmt_eta(self, secs: float) -> str:
+        if secs is None or secs <= 0 or not (secs < 10*3600):
+            return "--:--"
+        m, s = divmod(int(secs), 60)
+        h, m = divmod(m, 60)
+        return f"{h:d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+    def _update_progress(self, phase: str = "-"):
+        # Calcula % y ETA a partir de pasos hechos frente a total
+        if self.process_start is None:
+            return
+        done = max(0, int(self.done_steps))
+        total = max(1, int(self.total_steps))
+        pct = max(0.0, min(100.0, 100.0 * done / total))
+        elapsed = time.time() - self.process_start
+        eta = None
+        if done > 0:
+            rate = done / elapsed
+            remain = max(0, total - done)
+            eta = remain / rate if rate > 0 else None
+        text = f"Progreso: {pct:.1f}% | ETA: {self._fmt_eta(eta)} | Fase: {phase}"
+        def _apply():
+            self.progress['value'] = pct
+            self.progress_label.config(text=text)
+        self.master.after(0, _apply)
+
+    def browse_file(self):
+        file_path = filedialog.askopenfilename(filetypes=[("Archivos Excel", "*.xlsx;*.xls")])
+        if file_path:
+            self.file_path_var.set(file_path)
+            self.process_button.config(state='normal')
+            self.log(f"Archivo seleccionado: {file_path}")
+
+    def save_log(self):
+        try:
+            content = self.status_text.get("1.0", tk.END).strip()
+            if not content:
+                messagebox.showinfo("Guardar log", "No hay contenido de log para guardar todavía.")
+                return
+            default_name = f"ExchangeRateCorrector_log_v5_2_4.txt"
+            path = filedialog.asksaveasfilename(defaultextension=".txt", initialfile=default_name, filetypes=[("Text files", "*.txt")], title="Guardar log como .txt")
+            if not path:
+                return
+            with open(path, 'w', encoding='utf-8') as f:
+                ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                f.write(f"Exchange Rate Corrector v5.2.4\nGuardado: {ts}\n\n")
+                f.write(content)
+            messagebox.showinfo("Guardar log", f"Log guardado en:\n{path}")
+        except Exception as e:
+            messagebox.showerror("Error al guardar log", str(e))
+
+    def start_processing(self):
+        if not self.file_path_var.get():
+            messagebox.showwarning("Atención", "Selecciona primero un archivo de entrada.")
+            return
+        input_path = self.file_path_var.get()
+        output_path = filedialog.asksaveasfilename(defaultextension=".xlsx", initialfile="Output_with_Exchange_Rates_v5_2_4.xlsx", filetypes=[("Archivos Excel", "*.xlsx")], title="Guardar archivo de salida")
+        if not output_path:
+            self.log("Guardado cancelado.")
+            return
+        self.process_button.config(state='disabled')
+        threading.Thread(target=self.process_file, args=(input_path, output_path), daemon=True).start()
+
+    # ---------------- HTTP helper con anti-429 ----------------
+    def _http_get_json(self, url: str, params=None, pair_key: Optional[Tuple]=None, purpose: str = "hist"):
+        try:
+            r = self.session.get(url, params=params, timeout=HTTP_TIMEOUT)
+            if r.status_code == 429:
+                if pair_key is not None:
+                    self.pair_429_counts[pair_key] += 1
+                self.global_429_count += 1
+                # Si se va a saltar, no dormir
+                if pair_key is not None and self.pair_429_counts[pair_key] >= MAX_429_PER_PAIR and SKIP_ON_429:
+                    self.log("Umbral de 429 por par alcanzado; saltando a fallbacks sin espera...")
+                    if purpose == "hist" and self.global_429_count >= EXH_DISABLE_HIST_AFTER_429:
+                        self.exh_hist_disabled = True
+                        self.log("EXHOST histórico deshabilitado por exceso de 429 en este run.")
+                    return None
+                ra = r.headers.get("Retry-After")
+                if ra:
+                    try:
+                        wait = max(float(ra), RATE_LIMIT_BASE_S)
+                    except Exception:
+                        wait = self.global_429_wait
+                else:
+                    wait = self.global_429_wait
+                wait = min(wait, RATE_LIMIT_MAX_S)
+                self.log(f"429 recibido. Esperando {wait:.1f}s (global={self.global_429_count}, par={self.pair_429_counts.get(pair_key,0)})...")
+                time.sleep(wait)
+                self.global_429_wait = min(self.global_429_wait * 2, RATE_LIMIT_MAX_S)
+                if purpose == "hist" and self.global_429_count >= EXH_DISABLE_HIST_AFTER_429:
+                    self.exh_hist_disabled = True
+                    self.log("EXHOST histórico deshabilitado por exceso de 429 en este run.")
+                r = self.session.get(url, params=params, timeout=HTTP_TIMEOUT)
+            if r.ok:
+                try:
+                    self.global_429_wait = max(RATE_LIMIT_BASE_S, self.global_429_wait * 0.7)
+                    return r.json()
+                except Exception as e:
+                    self.log(f"Error parseando JSON de {url}: {e}")
+                    return None
+            self.log(f"HTTP {r.status_code} al llamar {url} {params or ''}")
+        except Exception as e:
+            self.log(f"Error HTTP al llamar {url}: {e}")
+        return None
+
+    # ---------------- exchangerate.host helpers ----------------
+    def _exh_convert(self, from_ccy: str, to_ccy: str, dt: Optional[pd.Timestamp]):
+        params = {"from": from_ccy.upper(), "to": to_ccy.upper(), "amount": 1}
+        if EXHOST_API_KEY and EXHOST_USE_API_KEY:
+            params["access_key"] = EXHOST_API_KEY
+        if isinstance(dt, pd.Timestamp):
+            params["date"] = dt.date().isoformat()
+        pair_key = ("convert", params.get("from"), params.get("to"), params.get("date"))
+        data = self._http_get_json(f"{EXHOST_BASE}/convert", params, pair_key=pair_key, purpose="hist" if params.get("date") else "latest")
+        if data and data.get("success") is False:
+            self.log(f"/convert sin éxito ({from_ccy}->{to_ccy}): {data.get('error') or data}")
+        if data and data.get("result") is not None:
+            try:
+                return float(data["result"])
+            except Exception:
+                return None
+        return None
+
+    def _exh_latest(self, base: str, symbol: str):
+        params = {"base": base.upper(), "symbols": symbol.upper()}
+        if EXHOST_API_KEY and EXHOST_USE_API_KEY:
+            params["access_key"] = EXHOST_API_KEY
+        pair_key = ("latest", params.get("base"), params.get("symbols"))
+        data = self._http_get_json(f"{EXHOST_BASE}/latest", params, pair_key=pair_key, purpose="latest")
+        if data and isinstance(data.get("rates"), dict):
+            return data["rates"].get(symbol.upper())
+        return None
+
+    def _exh_convert_with_backoff(self, from_ccy: str, to_ccy: str, dt: pd.Timestamp, days_back: int = BACKOFF_DAYS):
+        if self.exh_hist_disabled:
+            return None, None
+        for i in range(0, max(0, days_back) + 1):
+            time.sleep(random.randint(THROTTLE_MS_MIN, THROTTLE_MS_MAX) / 1000.0)
+            dt_i = dt - pd.Timedelta(days=i)
+            rate = self._exh_convert(from_ccy, to_ccy, dt_i)
+            if rate is None:
+                inv = self._exh_convert(to_ccy, from_ccy, dt_i)
+                if inv and inv != 0:
+                    rate = 1.0 / inv
+                    src = SRC_EXH_CONVERT_INV
+                    self.log(f"Usando /convert invertido para {from_ccy}->{to_ccy} en {dt_i.date().isoformat()}")
+                else:
+                    src = None
+            else:
+                src = SRC_EXH_CONVERT
+            if rate is not None:
+                if i > 0:
+                    self.log(f"Backoff de fecha: usando {dt_i.date().isoformat()} para {from_ccy}->{to_ccy}")
+                return float(rate), src
+        return None, None
+
+    # ---------------- Frankfurter helpers ----------------
+    def _frankfurter_rate(self, dt: Optional[pd.Timestamp], base: str, target: str, latest: bool = False):
+        base, target = base.upper(), target.upper()
+        if latest:
+            url = f"{FRANKFURTER_BASE}/latest"
+        else:
+            if pd.isna(dt):
+                return None
+            url = f"{FRANKFURTER_BASE}/{dt.date().isoformat()}"
+        data = self._http_get_json(url, {"base": base, "symbols": target})
+        if data and isinstance(data.get("rates"), dict):
+            return data["rates"].get(target)
+        return None
+
+    # ---------------- OER helpers ----------------
+    def _oer_rate_latest(self, base: str, target: str = "USD"):
+        if not (OER_API_KEY and USE_OER_LATEST):
+            return None
+        data = self._http_get_json("https://openexchangerates.org/api/latest.json", {"app_id": OER_API_KEY})
+        if data and isinstance(data.get("rates"), dict):
+            rates = data["rates"]
+            base = base.upper(); target = target.upper()
+            if base in rates and target in rates:
+                try:
+                    return float(rates[target]) / float(rates[base])
+                except Exception:
+                    return None
+        return None
+
+    def _oer_rate_historic(self, dt: pd.Timestamp, base: str, target: str = "USD"):
+        if not (OER_API_KEY and USE_OER_HISTORIC) or pd.isna(dt):
+            return None
+        day = dt.date().isoformat()
+        data = self._http_get_json(f"https://openexchangerates.org/api/historical/{day}.json", {"app_id": OER_API_KEY})
+        if data and isinstance(data.get("rates"), dict):
+            rates = data["rates"]
+            base = base.upper(); target = target.upper()
+            if base in rates and target in rates:
+                try:
+                    return float(rates[target]) / float(rates[base])
+                except Exception:
+                    return None
+        return None
+
+    # ---------------- Obtener tasas con orden configurable ----------------
+    def get_historic_rate(self, the_date: pd.Timestamp, base: str, target: str):
+        if pd.isna(the_date) or not base or not target:
+            return None, None
+        base, target = base.upper(), target.upper()
+        if base == target:
+            return 1.0, SRC_SAME
+        key = (the_date.date().isoformat(), base, target)
+        if key in self.hist_cache:
+            return self.hist_cache[key]
+        rate, src = None, None
+        for provider in HIST_PROVIDER_ORDER:
+            if provider == 'OER':
+                r = self._oer_rate_historic(the_date, base, target)
+                if r is not None:
+                    rate, src = float(r), SRC_OER_HIST
+                    self.log(f"Usando OER histórico para {base}->{target} en {the_date.date().isoformat()}")
+                    break
+            elif provider == 'EXH':
+                r, s = self._exh_convert_with_backoff(base, target, the_date, days_back=BACKOFF_DAYS)
+                if r is not None:
+                    rate, src = r, s
+                    break
+            elif provider == 'FF':
+                r1 = self._frankfurter_rate(the_date, base, "EUR", latest=False)
+                r2 = self._frankfurter_rate(the_date, "EUR", target, latest=False)
+                if r1 is not None and r2 is not None:
+                    rate, src = float(r1) * float(r2), SRC_FF_EUR
+                    self.log(f"Usando cruce por EUR (Frankfurter) para {base}->{target} en {the_date.date().isoformat()}")
+                    break
+        if rate is None:
+            self.log(f"No se encontró tasa histórica para {base}->{target} en {the_date.date().isoformat()}")
+        self.hist_cache[key] = (rate, src)
+        return rate, src
+
+    def get_latest_rate(self, base: str, target: str):
+        if not base or not target:
+            return None, None
+        base, target = base.upper(), target.upper()
+        if base == target:
+            return 1.0, SRC_SAME
+        key = (base, target)
+        if key in self.latest_cache:
+            return self.latest_cache[key]
+        rate, src = None, None
+        for provider in LATEST_PROVIDER_ORDER:
+            if provider == 'OER':
+                r = self._oer_rate_latest(base, target)
+                if r is not None:
+                    rate, src = float(r), SRC_OER_LATEST
+                    self.log(f"Usando OER latest para {base}->{target}")
+                    break
+            elif provider == 'EXH':
+                r = self._exh_convert(base, target, None)
+                if r is not None:
+                    rate, src = float(r), SRC_EXH_CONVERT
+                    break
+                inv = self._exh_convert(target, base, None)
+                if inv and inv != 0:
+                    rate, src = 1.0 / inv, SRC_EXH_CONVERT_INV
+                    self.log(f"Usando /convert invertido para {base}->{target} (latest)")
+                    break
+                r = self._exh_latest(base, target)
+                if r is not None:
+                    rate, src = float(r), SRC_EXH_LATEST
+                    break
+                inv = self._exh_latest(target, base)
+                if inv and inv != 0:
+                    rate, src = 1.0 / inv, SRC_EXH_LATEST_INV
+                    self.log(f"Usando /latest invertido para {base}->{target}")
+                    break
+            elif provider == 'FF':
+                r1 = self._frankfurter_rate(None, base, "EUR", latest=True)
+                r2 = self._frankfurter_rate(None, "EUR", target, latest=True)
+                if r1 is not None and r2 is not None:
+                    rate, src = float(r1) * float(r2), SRC_FF_EUR
+                    self.log(f"Usando cruce por EUR (Frankfurter latest) para {base}->{target}")
+                    break
+        if rate is None:
+            self.log(f"No se encontró tasa latest para {base}->{target}")
+        self.latest_cache[key] = (rate, src)
+        return rate, src
+
+    # ---------------- Data layer ----------------
+    def _validate_columns(self, df: pd.DataFrame, required: list):
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise ValueError(f"Faltan las siguientes columnas en el archivo Excel: {missing}")
+
+    def _parse_registration_date(self, s):
+        if pd.isna(s):
+            return pd.NaT
+        if isinstance(s, (int, float, np.integer, np.floating)):
+            if 15000 <= float(s) <= 90000:
+                try:
+                    return pd.to_datetime(s, unit='D', origin='1899-12-30')
+                except Exception:
+                    return pd.NaT
+            for unit in ('s', 'ms'):
+                try:
+                    return pd.to_datetime(s, unit=unit)
+                except Exception:
+                    pass
+            return pd.NaT
+        for dayfirst in (False, True):
+            try:
+                return pd.to_datetime(s, errors='raise', infer_datetime_format=True, dayfirst=dayfirst)
+            except Exception:
+                pass
+        return pd.NaT
+
+    def _currency_from_country(self, country_norm: str, reg_date: Optional[date]) -> Optional[str]:
+        if not country_norm:
+            return None
+        if country_norm in ("croacia", "croatia"):
+            if reg_date and reg_date >= date(2023, 1, 1):
+                return "EUR"
+            return "HRK"
+        return COUNTRY_TO_CURRENCY.get(country_norm)
+
+    def read_input(self, path: str) -> pd.DataFrame:
+        df = pd.read_excel(path, engine="openpyxl")
+        df.columns = df.columns.str.strip()
+        self._validate_columns(df, ["Cost in Local Currency", "Registration Date"])
+        df["Cost in Local Currency"] = pd.to_numeric(df["Cost in Local Currency"], errors="coerce")
+        df["Registration Date"] = df["Registration Date"].apply(self._parse_registration_date)
+        total = len(df); valid = df["Registration Date"].notna().sum(); nat = total - valid
+        sample = df["Registration Date"].head(5).astype(str).tolist()
+        self.log(f"Fechas 'Registration Date': válidas={valid}, NaT={nat} (muestra 5: {sample})")
+        if "Currency" in df.columns:
+            df["Currency"] = df["Currency"].astype(str).str.upper().str.strip()
+        else:
+            if "Country" not in df.columns:
+                raise ValueError("Falta 'Currency' y no hay 'Country' para inferirla.")
+            df["Country_norm"] = df["Country"].apply(_norm_country_raw)
+            def derive_ccy(row):
+                d = row["Registration Date"]
+                d = d.date() if pd.notna(d) else None
+                return self._currency_from_country(row["Country_norm"], d)
+            df["Currency"] = df.apply(derive_ccy, axis=1)
+        if "Country" in df.columns and "Country_norm" not in df.columns:
+            df["Country_norm"] = df["Country"].apply(_norm_country_raw)
+        unknown = df.loc[df["Currency"].isna(), "Country"].dropna().unique()
+        if len(unknown) > 0:
+            self.log(f"Países no reconocidos (sin moneda): {unknown}")
+        for col in [
+            "Exchange Rate (on Registration Date)",
+            "Exchange Rate",
+            "Cost in USD",
+            "Exchange Rate Today",
+            "Updated Cost in USD",
+            "Rate Status",
+            "Rate Source (Historic)",
+            "Rate Source (Latest)",
+        ]:
+            if col not in df.columns:
+                df[col] = pd.NA
+        return df
+
+    # ---------------- Processing ----------------
+    def process_file(self, input_path: str, output_path: str):
+        self.process_start = time.time(); self.done_steps = 0; self.total_steps = 1
+        self._update_progress(phase="Preparación")
+        start_ts = time.time()
+        self.log("Iniciando procesamiento v5.2.4...")
+        src_counter_hist = Counter(); src_counter_latest = Counter()
+        try:
+            df = self.read_input(input_path)
+
+            # Preparar deduplicados
+            mask_pairs = df["Currency"].notna() & df["Registration Date"].notna()
+            pairs = df.loc[mask_pairs, ["Currency", "Registration Date"]].copy()
+            pairs["Registration Date"] = pd.to_datetime(pairs["Registration Date"]).dt.date
+            pairs = pairs.drop_duplicates()
+
+            unique_ccys = sorted(set([str(c) for c in df["Currency"].dropna().unique()]))
+
+            # Inicializar progreso total (histórico + latest)
+            self.total_steps = max(1, len(pairs) + len(unique_ccys))
+            self.done_steps = 0
+            self._update_progress(phase="Histórico")
+
+            # Histórico (deduplicado por (ccy, fecha))
+            hist_map: Dict[Tuple[str, date], Tuple[Optional[float], Optional[str]]] = {}
+            for i, (ccy, d) in enumerate(pairs.itertuples(index=False), start=1):
+                time.sleep(random.randint(THROTTLE_MS_MIN, THROTTLE_MS_MAX) / 1000.0)
+                rate, src = self.get_historic_rate(pd.Timestamp(d), str(ccy).upper(), TARGET_CURRENCY)
+                hist_map[(str(ccy).upper(), d)] = (rate, src)
+                if src:
+                    src_counter_hist[src] += 1
+                self.done_steps += 1
+                if (i % 1) == 0:
+                    self._update_progress(phase="Histórico")
+                if i % 25 == 0 or i == len(pairs):
+                    self.log(f"Progreso histórico (dedup): {i}/{len(pairs)}")
+
+            # Rellenar histórico en filas
+            def _hist_lookup(row):
+                c = row.get("Currency"); rd = row.get("Registration Date")
+                if pd.isna(c) or pd.isna(rd):
+                    return pd.NA, pd.NA
+                return hist_map.get((str(c).upper(), pd.to_datetime(rd).date()), (pd.NA, pd.NA))
+
+            hist_values = df.apply(_hist_lookup, axis=1)
+            df["Exchange Rate (on Registration Date)"] = hist_values.apply(lambda x: x[0])
+            df["Exchange Rate"] = df["Exchange Rate (on Registration Date)"]
+            df["Rate Source (Historic)"] = hist_values.apply(lambda x: x[1])
+
+            df.loc[df["Exchange Rate"].notna(), "Rate Status"] = df["Rate Status"].fillna("ok_historic")
+            df.loc[df["Exchange Rate"].isna() & df["Rate Status"].isna(), "Rate Status"] = "historic_failed"
+
+            df["Cost in USD"] = pd.to_numeric(df["Cost in Local Currency"], errors="coerce") * pd.to_numeric(df["Exchange Rate"], errors="coerce")
+
+            # Latest por divisa
+            self._update_progress(phase="Latest")
+            latest_map: Dict[str, Tuple[Optional[float], Optional[str]]] = {}
+            for i, c in enumerate(unique_ccys, start=1):
+                time.sleep(random.randint(THROTTLE_MS_MIN, THROTTLE_MS_MAX) / 1000.0)
+                rate, src = self.get_latest_rate(c, TARGET_CURRENCY)
+                latest_map[c] = (rate, src)
+                if src:
+                    src_counter_latest[src] += 1
+                self.done_steps += 1
+                if (i % 1) == 0:
+                    self._update_progress(phase="Latest")
+                if i % 25 == 0 or i == len(unique_ccys):
+                    self.log(f"Progreso latest (dedup): {i}/{len(unique_ccys)}")
+
+            lat_values = df["Currency"].map(latest_map)
+            df["Exchange Rate Today"] = lat_values.apply(lambda x: x[0] if isinstance(x, tuple) else pd.NA)
+            df["Rate Source (Latest)"] = lat_values.apply(lambda x: x[1] if isinstance(x, tuple) else pd.NA)
+
+            df["Updated Cost in USD"] = pd.to_numeric(df["Cost in Local Currency"], errors="coerce") * pd.to_numeric(df["Exchange Rate Today"], errors="coerce")
+
+            df.loc[df["Exchange Rate"].isna() & df["Exchange Rate Today"].notna(), "Rate Status"] = (
+                df["Rate Status"].replace({pd.NA: None}).apply(lambda x: "ok_latest_only" if x in (None, "historic_failed") else x)
+            )
+
+            total = len(df)
+            hist_ok = int(df["Exchange Rate"].notna().sum())
+            latest_ok = int(df["Exchange Rate Today"].notna().sum())
+            self.log(f"Resumen: histórico OK {hist_ok}/{total}; latest OK {latest_ok}/{total}")
+            if src_counter_hist:
+                self.log("Fuentes histórico: " + ", ".join([f"{k}:{v}" for k,v in src_counter_hist.items()]))
+            if src_counter_latest:
+                self.log("Fuentes latest: " + ", ".join([f"{k}:{v}" for k,v in src_counter_latest.items()]))
+
+            # Excel de salida
+            self._update_progress(phase="Escritura Excel")
+            with pd.ExcelWriter(output_path, engine="openpyxl", datetime_format="yyyy-mm-dd") as writer:
+                df.to_excel(writer, index=False, sheet_name="Sheet1")
+                try:
+                    ws = writer.book["Sheet1"]
+                    ws.freeze_panes = "A2"
+                    ws.auto_filter.ref = ws.dimensions
+                    header_fill = PatternFill("solid", fgColor="1F4E78")
+                    header_font = Font(color="FFFFFF", bold=True)
+                    for cell in ws[1]:
+                        cell.fill = header_fill
+                        cell.font = header_font
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+                    tbl = Table(displayName="RatesTable", ref=ws.dimensions)
+                    tbl.tableStyleInfo = TableStyleInfo(name="TableStyleMedium9", showRowStripes=True, showColumnStripes=False)
+                    ws.add_table(tbl)
+                    fmt_date = numbers.FORMAT_DATE_YYYYMMDD2
+                    fmt_money = '#,##0.00'
+                    fmt_usd   = '$#,##0.00'
+                    col_idx = {c.value: c.column for c in ws[1]}
+                    max_row = ws.max_row
+                    if "Registration Date" in col_idx:
+                        col = col_idx["Registration Date"]
+                        for r in range(2, max_row + 1):
+                            ws.cell(r, col).number_format = fmt_date
+                    for name in ["Cost in Local Currency", "Updated Cost in USD", "Cost in USD"]:
+                        if name in col_idx:
+                            col = col_idx[name]
+                            fmt = fmt_usd if "USD" in name else fmt_money
+                            for r in range(2, max_row + 1):
+                                ws.cell(r, col).number_format = fmt
+                    for column_cells in ws.columns:
+                        length = max(len(str(cell.value)) if cell.value is not None else 0 for cell in column_cells)
+                        ws.column_dimensions[column_cells[0].column_letter].width = min(max(12, length + 2), 45)
+                except Exception:
+                    pass
+
+            # Finalizar progreso 100%
+            self.done_steps = self.total_steps
+            self._update_progress(phase="Completado")
+
+            elapsed = time.time() - start_ts
+            self.log(f"Archivo guardado en: {output_path}")
+            self.log(f"Tiempo total: {elapsed:.1f} s")
+            self.master.after(0, lambda: messagebox.showinfo("Éxito", "Procesamiento v5.2.4 completado."))
+        except Exception as e:
+            self.log(f"Error: {e}")
+            self.master.after(0, lambda: messagebox.showerror("Error", str(e)))
+        finally:
+            self.master.after(0, lambda: self.process_button.config(state='normal'))
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = ExchangeRateApp(root)
+    root.mainloop()
